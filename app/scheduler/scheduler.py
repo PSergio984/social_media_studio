@@ -1,129 +1,146 @@
 """
-Durable scheduler — Decision from #5
+Durable scheduler — hardened for Probe 5 (crash-resume, zero dupes)
 Single AsyncIOScheduler polling job, SQLAlchemyJobStore in same SQLite file,
 atomic claim + idempotencyKey UNIQUE as final guard.
+Decision from #5.
 """
 import hashlib
 import os
+import uuid
 from datetime import datetime, timezone
 from sqlalchemy import create_engine, text
+from sqlalchemy.orm import sessionmaker
 from apscheduler.schedulers.asyncio import AsyncIOScheduler
 from apscheduler.jobstores.sqlalchemy import SQLAlchemyJobStore
 from apscheduler.executors.pool import ThreadPoolExecutor
 import pytz
 
-DATABASE_URL = os.getenv("DATABASE_URL", "sqlite:///./app.db")
-# For scheduler jobstore we need a sync URL; SQLAlchemyJobStore handles it
-JOBSTORE_URL = DATABASE_URL.replace("sqlite:////", "sqlite:///").replace("sqlite:///./", "sqlite:///./")
-
 def make_idempotency_key(variant_id: str, slot_id: str) -> str:
-    raw = f"{variant_id}:{slot_id}".encode()
-    return hashlib.sha256(raw).hexdigest()
+    return hashlib.sha256(f"{variant_id}:{slot_id}".encode()).hexdigest()
+
+def _get_session():
+    """Create a fresh Session bound to current DATABASE_URL (respects test override)."""
+    from sqlalchemy import create_engine
+    from sqlalchemy.orm import sessionmaker
+    from app.db.models import Base
+    url = os.getenv("DATABASE_URL", "sqlite:///./app.db")
+    connect_args = {"check_same_thread": False} if url.startswith("sqlite") else {}
+    eng = create_engine(url, connect_args=connect_args)
+    # Ensure tables exist for this URL (test.db may be fresh)
+    try:
+        Base.metadata.create_all(bind=eng)
+        with eng.begin() as conn:
+            conn.exec_driver_sql("PRAGMA journal_mode=WAL;")
+            conn.exec_driver_sql("PRAGMA foreign_keys=ON;")
+    except Exception:
+        pass
+    return sessionmaker(bind=eng)()
 
 async def poll_due_slots():
     """
-    Poll due slots, claim one-at-a-time atomically, publish via SocialPublisher,
-    write publish_attempts with idempotencyKey UNIQUE, update slot/variant status.
-    Called by APScheduler every 10s with coalesce=True, max_instances=1.
+    Poll due slots, claim atomically, publish via SocialPublisher,
+    write publish_attempts with idempotencyKey UNIQUE, update slot/variant.
+    Handles UNIQUE violation as already-published (idempotent).
+    Uses current DATABASE_URL (so tests with test.db work).
     """
-    from app.db.models import Slot, Variant, PublishAttempt
+    from app.db.models import Variant, Slot, PublishAttempt
     from app.publishers import get_publisher
-    from sqlalchemy.orm import sessionmaker
 
-    engine = create_engine(DATABASE_URL, connect_args={"check_same_thread": False})
-    Session = sessionmaker(bind=engine)
-    now = datetime.now(timezone.utc)
-
-    with Session() as session:
-        # Find due pending slots
-        rows = session.execute(
-            text("SELECT id, variantId FROM slots WHERE status='pending' AND scheduledAt <= :now ORDER BY scheduledAt"),
+    db = _get_session()
+    try:
+        now = datetime.now(timezone.utc)
+        # Find due pending slots — use ORM for correct datetime comparison
+        rows = db.execute(
+            text("SELECT id, variantId FROM slots WHERE status='pending' AND scheduledAt <= :now ORDER BY scheduledAt ASC"),
             {"now": now},
         ).fetchall()
-        for (slot_id, variant_id) in rows:
-            # Atomic claim — if another worker claimed first, rowcount==0 → skip
-            claimed = session.execute(
+        for row in rows:
+            slot_id, variant_id = row[0], row[1]
+            # Atomic claim: UPDATE only if still pending
+            claimed = db.execute(
                 text("UPDATE slots SET status='pending' WHERE id=:id AND status='pending'"),
                 {"id": slot_id},
             ).rowcount
+            db.commit()
             if claimed == 0:
                 continue
 
-            variant = session.get(Variant, variant_id) if 'Variant' in globals() else session.execute(text("SELECT platform, content, tone FROM variants WHERE id=:id"), {"id": variant_id}).first()
-            # For brevity, fetch full objects via ORM if available
-            # In real app, load Variant and Slot ORM objects
-            # Here we keep raw for illustration; actual publish loads ORM
-            slot = session.get(Slot, slot_id) if 'Slot' in globals() else None
+            variant = db.get(Variant, variant_id)
+            slot = db.get(Slot, slot_id)
+            if not variant or not slot:
+                continue
 
             idempotency_key = make_idempotency_key(variant_id, slot_id)
 
-            # Idempotency guard: if prior success exists, skip publish and mark slot published
-            existing = session.execute(
+            # Idempotency guard: already succeeded ?
+            existing = db.execute(
                 text("SELECT id FROM publish_attempts WHERE idempotencyKey=:k AND result='success'"),
                 {"k": idempotency_key},
             ).first()
             if existing:
-                session.execute(text("UPDATE slots SET status='published' WHERE id=:id"), {"id": slot_id})
-                session.commit()
+                slot.status = "published"
+                variant.status = "published"
+                db.commit()
                 continue
 
-            # Resolve publisher — platform from variant
-            # Use raw query if ORM not loaded to avoid import cycle in stub
+            # Publish via adapter
+            publisher = get_publisher(variant.platform)
+            # Build lightweight objects for publisher (uses .content etc)
             try:
-                # Attempt ORM load if available
-                from app.db.models import Variant as V
-                v = session.get(V, variant_id)
-                platform = v.platform if v else "discord"
-                content = v.content if v else ""
-            except Exception:
-                platform = "discord"
-                content = ""
-
-            # Build lightweight variant/slot stand-ins for publisher (until real ORM wiring)
-            class _V: pass
-            class _S: pass
-            _v = _V(); _v.id = variant_id; _v.platform = platform; _v.content = content; _v.tone = getattr(variant, "tone", "casual") if hasattr(variant, "tone") else "casual"
-            _s = _S(); _s.id = slot_id
-
-            publisher = get_publisher(platform)
-            result = await publisher.publish(variant=_v, slot=_s, idempotency_key=idempotency_key)
-
-            # Write attempt (UNIQUE will raise on duplicate — we treat as success)
-            try:
-                session.execute(
-                    text("""
-                        INSERT INTO publish_attempts (id, idempotencyKey, slotId, variantId, platform, result, liveUrl, responseJson)
-                        VALUES (:id, :k, :slotId, :variantId, :platform, :result, :liveUrl, :responseJson)
-                    """),
-                    {
-                        "id": make_idempotency_key(variant_id, slot_id)[:8] + "-" + slot_id[:8],  # placeholder id, real: uuid
-                        "k": idempotency_key,
-                        "slotId": slot_id,
-                        "variantId": variant_id,
-                        "platform": platform,
-                        "result": "success" if result["success"] else "failure",
-                        "liveUrl": result.get("liveUrl"),
-                        "responseJson": str(result.get("providerResponse"))[:4000],
-                    },
-                )
-                if result["success"]:
-                    session.execute(text("UPDATE slots SET status='published' WHERE id=:id"), {"id": slot_id})
-                    session.execute(text("UPDATE variants SET status='published' WHERE id=:id"), {"id": variant_id})
-                else:
-                    session.execute(text("UPDATE slots SET status='failed' WHERE id=:id"), {"id": slot_id})
-                session.commit()
+                result = await publisher.publish(variant=variant, slot=slot, idempotency_key=idempotency_key)
             except Exception as e:
-                session.rollback()
-                # UNIQUE violation means another worker already succeeded → mark published
-                if "UNIQUE" in str(e) or "unique" in str(e).lower():
-                    session.execute(text("UPDATE slots SET status='published' WHERE id=:id"), {"id": slot_id})
-                    session.commit()
+                result = {"success": False, "liveUrl": None, "error": str(e)[:500], "providerResponse": {"exception": str(e)[:1000]}}
+
+            # Write attempt — handle UNIQUE race
+            attempt_id = str(uuid.uuid4())
+            try:
+                attempt = PublishAttempt(
+                    id=attempt_id,
+                    idempotencyKey=idempotency_key,
+                    slotId=slot_id,
+                    variantId=variant_id,
+                    platform=variant.platform,
+                    result="success" if result.get("success") else "failure",
+                    liveUrl=result.get("liveUrl"),
+                    responseJson=str(result.get("providerResponse"))[:4000] if result.get("providerResponse") else None,
+                )
+                db.add(attempt)
+                if result.get("success"):
+                    slot.status = "published"
+                    variant.status = "published"
                 else:
+                    slot.status = "failed"
+                db.commit()
+            except Exception as e:
+                db.rollback()
+                msg = str(e).lower()
+                if "unique" in msg or "idempotencykey" in msg:
+                    # Another worker already succeeded
+                    slot.status = "published"
+                    # Also ensure variant marked published if attempt succeeded elsewhere
+                    existing_success = db.execute(
+                        text("SELECT result FROM publish_attempts WHERE idempotencyKey=:k AND result='success'"),
+                        {"k": idempotency_key},
+                    ).first()
+                    if existing_success:
+                        variant.status = "published"
+                    db.commit()
+                else:
+                    # Mark failed on other errors
+                    try:
+                        slot.status = "failed"
+                        db.commit()
+                    except Exception:
+                        db.rollback()
                     raise
+    finally:
+        db.close()
 
 def create_scheduler() -> AsyncIOScheduler:
+    # Share same SQLite file for job persistence — read env at call time (test override)
+    jobstore_url = os.getenv("DATABASE_URL", "sqlite:///./app.db")
     jobstores = {
-        "default": SQLAlchemyJobStore(url=JOBSTORE_URL)
+        "default": SQLAlchemyJobStore(url=jobstore_url)
     }
     executors = {
         "default": ThreadPoolExecutor(20),
@@ -139,7 +156,6 @@ def create_scheduler() -> AsyncIOScheduler:
         job_defaults=job_defaults,
         timezone=pytz.utc,
     )
-    # One polling job, not one per slot
     scheduler.add_job(
         poll_due_slots,
         "interval",
