@@ -1,0 +1,9 @@
+# One-command run, seed data, and README gate
+
+A stranger must run Probe 1 (ingest → honest variants) with one command and find proof in EVIDENCE.md (Gates 5–7, submission).
+
+Decided: Primary run is bare FastAPI with SQLite — `pip install -r requirements.txt && cp .env.example .env` (fill `DISCORD_WEBHOOK_URL`) → `uvicorn app.main:app --reload --port 8000` with `DATABASE_URL=sqlite:///./app.db` (shared domain + APScheduler `SQLAlchemyJobStore`). Seed via `python seed/seed.py` which `POST /posts` (from `seed/sample.md`) then `POST /posts/{id}/variants/generate` (templates + `validate_variant` per ADR-0001, Probe 2) and prints variant ids; probes 2/3 are then `curl -X POST .../variants/generate` (bad variant → `400 LENGTH`) and `curl -X POST .../slots` (draft variant → `400 STATUS` then approve → `201`). Optional `docker-compose.yml` for Postgres variant later (`db` + `app` + volume) but not required for SQLite MVP or grade. README has: What system does, architecture diagram (`post → variant (validate) → review (draft→approved) → slot → scheduler (poll-due 10s, coalesce, UNIQUE) → SocialPublisher (discord/mock_x/mock_linkedin) → publish_attempts`), Stack (Python FastAPI, SQLite WAL, APScheduler `AsyncIOScheduler`, Discord webhook), Quick start (exact 5 commands + seed + probe curls), EVIDENCE.md index, Known limitations (text-only, no images/analytics, stretch after core). `requirements.txt` pins `fastapi, uvicorn, sqlalchemy, apscheduler, httpx, python-multipart`.
+
+Rejected: `docker compose up` as only path (heavier `$0` for SQLite-only MVP; Brief §7 says SQLite or Postgres via Docker — either qualifies, but stranger should not need Docker to pass).
+
+Consequences: `app/main.py` creates FastAPI + scheduler (`create_scheduler`) on startup; `README.md` is the single guide for reviewer Probes 1–6; `seed/` proves Gates 2–3 without direct DB inserts.
