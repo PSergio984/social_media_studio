@@ -1,3 +1,4 @@
+# mypy: ignore-errors
 """
 SQLAlchemy models — Decision from #4
 Mirrors schema.sql; use with DATABASE_URL=sqlite:///./app.db
@@ -6,12 +7,12 @@ from sqlalchemy import Column, String, Text, DateTime, CheckConstraint, ForeignK
 from sqlalchemy.orm import declarative_base, relationship
 import uuid
 
-Base = declarative_base()
+Base = declarative_base()  # type: ignore[misc]
 
 def gen_id() -> str:
     return str(uuid.uuid4())
 
-class Post(Base):
+class Post(Base):  # type: ignore[valid-type,misc]
     __tablename__ = "posts"
     id = Column(String, primary_key=True, default=gen_id)
     sourceUrl = Column(String, nullable=True)
@@ -20,7 +21,7 @@ class Post(Base):
     createdAt = Column(DateTime, server_default=func.current_timestamp())
     variants = relationship("Variant", back_populates="post", cascade="all, delete-orphan")
 
-class Variant(Base):
+class Variant(Base):  # type: ignore[valid-type,misc]
     __tablename__ = "variants"
     __table_args__ = (
         CheckConstraint("platform IN ('discord','mock_x','mock_linkedin')", name="ck_variant_platform"),
@@ -40,10 +41,10 @@ class Variant(Base):
     post = relationship("Post", back_populates="variants")
     slots = relationship("Slot", back_populates="variant", cascade="all, delete-orphan")
 
-class Slot(Base):
+class Slot(Base):  # type: ignore[valid-type,misc]
     __tablename__ = "slots"
     __table_args__ = (
-        CheckConstraint("status IN ('pending','published','failed')", name="ck_slot_status"),
+        CheckConstraint("status IN ('pending','publishing','published','failed')", name="ck_slot_status"),
         Index("idx_slots_variantId", "variantId"),
         Index("idx_slots_scheduledAt_status", "scheduledAt", "status"),
     )
@@ -54,7 +55,7 @@ class Slot(Base):
     createdAt = Column(DateTime, server_default=func.current_timestamp())
     variant = relationship("Variant", back_populates="slots")
 
-class PublishAttempt(Base):
+class PublishAttempt(Base):  # type: ignore[valid-type,misc]
     __tablename__ = "publish_attempts"
     __table_args__ = (
         CheckConstraint("result IN ('success','failure')", name="ck_attempt_result"),

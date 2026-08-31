@@ -8,22 +8,23 @@ from sqlalchemy.orm import sessionmaker
 from .models import Base
 
 DATABASE_URL = os.getenv("DATABASE_URL", "sqlite:///./app.db")
-# SQLAlchemy needs sqlite://// for absolute, sqlite:///./ for relative
-# Our default sqlite:///./app.db is relative to CWD (project root) — fine
-connect_args = {"check_same_thread": False} if DATABASE_URL.startswith("sqlite") else {}
 
-engine = create_engine(DATABASE_URL, connect_args=connect_args, pool_pre_ping=True)
+def get_engine_for_url(url: str):
+    """Shared helper — extracts engine creation so scheduler and session share one shape."""
+    connect_args = {"check_same_thread": False} if url.startswith("sqlite") else {}
+    eng = create_engine(url, connect_args=connect_args, pool_pre_ping=True)
+    if url.startswith("sqlite"):
+        @event.listens_for(eng, "connect")
+        def _set_sqlite_pragmas(dbapi_connection, connection_record):
+            cursor = dbapi_connection.cursor()
+            try:
+                cursor.execute("PRAGMA journal_mode=WAL;")
+                cursor.execute("PRAGMA foreign_keys=ON;")
+            finally:
+                cursor.close()
+    return eng
 
-# Ensure WAL + FK on each new connection for SQLite
-if DATABASE_URL.startswith("sqlite"):
-    @event.listens_for(engine, "connect")
-    def _set_sqlite_pragmas(dbapi_connection, connection_record):
-        cursor = dbapi_connection.cursor()
-        try:
-            cursor.execute("PRAGMA journal_mode=WAL;")
-            cursor.execute("PRAGMA foreign_keys=ON;")
-        finally:
-            cursor.close()
+engine = get_engine_for_url(DATABASE_URL)
 
 SessionLocal = sessionmaker(autocommit=False, autoflush=False, bind=engine)
 

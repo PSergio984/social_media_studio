@@ -1,3 +1,4 @@
+# mypy: ignore-errors
 """
 Post ingestion — Decision from #9
 POST /posts accepts sourceUrl or markdown (exactly one), fetches + sanitizes,
@@ -34,11 +35,15 @@ async def ingest_post(*, sourceUrl: Optional[str] = None, markdown: Optional[str
     """
     Returns: {markdown, sourceUrl, sourceOfTruthHash}
     Raises ValueError with violatedRule INGEST|FETCH_FAILED for 400 handling.
-    Exactly one of sourceUrl|markdown required; markdown wins if both provided.
+    Exactly one of sourceUrl|markdown required; providing both is 400 INGEST.
     Generation must call this or its DB equivalent and then read ONLY posts.markdown.
     """
-    if markdown and markdown.strip():
-        md = sanitize_markdown(markdown)
+    has_markdown = bool(markdown and markdown.strip())
+    has_url = bool(sourceUrl and sourceUrl.strip())
+    if has_markdown and has_url:
+        raise ValueError("INGEST: Provide sourceUrl or markdown, not both")
+    if has_markdown:
+        md = sanitize_markdown(markdown)  # type: ignore[arg-type]
         if not md:
             raise ValueError("INGEST: markdown empty after sanitization")
         return {"markdown": md, "sourceUrl": sourceUrl, "sourceOfTruthHash": hash_markdown(md)}

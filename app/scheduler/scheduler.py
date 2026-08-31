@@ -16,16 +16,17 @@ from apscheduler.executors.pool import ThreadPoolExecutor
 import pytz
 
 def make_idempotency_key(variant_id: str, slot_id: str) -> str:
-    return hashlib.sha256(f"{variant_id}:{slot_id}".encode()).hexdigest()
+    # Kept for backward compat — new code should use IdempotencyKey.of
+    from app.core.idempotency import IdempotencyKey
+    return str(IdempotencyKey.of(variant_id, slot_id))
 
 def _get_session():
-    """Create a fresh Session bound to current DATABASE_URL (respects test override)."""
-    from sqlalchemy import create_engine
+    """Create a fresh Session bound to current DATABASE_URL (respects test override) — reuses get_engine_for_url."""
     from sqlalchemy.orm import sessionmaker
     from app.db.models import Base
+    from app.db.session import get_engine_for_url
     url = os.getenv("DATABASE_URL", "sqlite:///./app.db")
-    connect_args = {"check_same_thread": False} if url.startswith("sqlite") else {}
-    eng = create_engine(url, connect_args=connect_args)
+    eng = get_engine_for_url(url)
     # Ensure tables exist for this URL (test.db may be fresh)
     try:
         Base.metadata.create_all(bind=eng)
@@ -49,6 +50,11 @@ async def poll_due_slots():
     db = _get_session()
     try:
         now = datetime.now(timezone.utc)
+        # Recover any publishing slots that never reached success (crash mid-publish) — treat as pending again
+        db.execute(
+            text("UPDATE slots SET status='pending' WHERE status='publishing' AND id NOT IN (SELECT slotId FROM publish_attempts WHERE result='success')"),
+        )
+        db.commit()
         # Find due pending slots — use ORM for correct datetime comparison
         rows = db.execute(
             text("SELECT id, variantId FROM slots WHERE status='pending' AND scheduledAt <= :now ORDER BY scheduledAt ASC"),
@@ -56,9 +62,9 @@ async def poll_due_slots():
         ).fetchall()
         for row in rows:
             slot_id, variant_id = row[0], row[1]
-            # Atomic claim: UPDATE only if still pending
+            # Atomic claim: move pending → publishing so concurrent poll sees rowcount 0 and skips publish
             claimed = db.execute(
-                text("UPDATE slots SET status='pending' WHERE id=:id AND status='pending'"),
+                text("UPDATE slots SET status='publishing' WHERE id=:id AND status='pending'"),
                 {"id": slot_id},
             ).rowcount
             db.commit()

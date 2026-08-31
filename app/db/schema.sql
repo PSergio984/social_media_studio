@@ -29,7 +29,7 @@ CREATE TABLE IF NOT EXISTS slots (
     id TEXT PRIMARY KEY,
     variantId TEXT NOT NULL REFERENCES variants(id) ON DELETE CASCADE,
     scheduledAt DATETIME NOT NULL,
-    status TEXT NOT NULL CHECK(status IN ('pending','published','failed')) DEFAULT 'pending',
+    status TEXT NOT NULL CHECK(status IN ('pending','publishing','published','failed')) DEFAULT 'pending',
     createdAt DATETIME DEFAULT CURRENT_TIMESTAMP
 );
 CREATE INDEX IF NOT EXISTS idx_slots_variantId ON slots(variantId);
