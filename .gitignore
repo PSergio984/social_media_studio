@@ -1,0 +1,36 @@
+# Secrets
+.env
+!.env.example
+
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+.mypy_cache/
+.pytest_cache/
+.ruff_cache/
+
+# SQLite / DB
+*.db
+*.sqlite
+*.sqlite3
+jobs.sqlite
+app.db
+
+# Node (if JS tooling added)
+node_modules/
+dist/
+build/
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Graphify / other generated
+graphify-out/
+.env.local
+
+# Logs
+*.log
